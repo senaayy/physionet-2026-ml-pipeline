@@ -1,0 +1,15 @@
+# Data files
+training_data/
+*.edf
+*.csv
+
+# Model outputs
+model_output/
+*.sav
+*.joblib
+*.pkl
+
+# Python artifacts
+__pycache__/
+*.pyc
+.DS_Store

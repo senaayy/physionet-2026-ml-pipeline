@@ -30,6 +30,30 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 # Build the absolute path to the CSV file relative to the script location
 DEFAULT_CSV_PATH = os.path.join(SCRIPT_DIR, 'channel_table.csv')
 
+# Feature vector sizes used when companion files are missing
+N_PHYSIOLOGICAL_FEATURES = 49  # 7 lead types * 7 stats
+N_ALGORITHMIC_FEATURES = 12
+
+
+def resolve_record_file(data_folder, site_id, filename, *subfolders):
+    """
+    Resolve an EDF path for both the official nested layout and a flat local layout.
+
+    Official:  data_folder/<subfolders...>/<site_id>/<filename>
+    Flat:      data_folder/<filename>
+    """
+    candidates = []
+    if subfolders:
+        candidates.append(os.path.join(data_folder, *subfolders, site_id, filename))
+        candidates.append(os.path.join(data_folder, *subfolders, filename))
+    candidates.append(os.path.join(data_folder, site_id, filename))
+    candidates.append(os.path.join(data_folder, filename))
+
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return None
+
 ################################################################################
 #
 # Required functions. Edit these functions to add your code, but do not change the arguments for the functions.
@@ -62,6 +86,7 @@ def train_model(data_folder, model_folder, verbose, csv_path=DEFAULT_CSV_PATH):
     
     pbar = tqdm(range(num_records), desc="Extracting Features", unit="record", disable=not verbose)
     for i in pbar:
+        patient_id = f'record_{i+1}'
         try:
             # Extract identifiers for this specific record
             record = patient_metadata_list[i]
@@ -77,27 +102,37 @@ def train_model(data_folder, model_folder, verbose, csv_path=DEFAULT_CSV_PATH):
             patient_data = load_demographics(patient_data_file, patient_id, session_id)
             demographic_features = extract_demographic_features(patient_data)
 
-            # Load signal data.
-
-            # Load the physiological signal.
-            physiological_data_file = os.path.join(data_folder, PHYSIOLOGICAL_DATA_SUBFOLDER, site_id, f"{patient_id}_ses-{session_id}.edf")
-            # --- Check if the file actually exists before proceeding ---
-            if not os.path.exists(physiological_data_file):
+            # Load the physiological signal (required).
+            physiological_data_file = resolve_record_file(
+                data_folder, site_id, f"{patient_id}_ses-{session_id}.edf",
+                PHYSIOLOGICAL_DATA_SUBFOLDER)
+            if physiological_data_file is None:
                 if verbose:
-                    print(f"  ! Missing physiological data for {patient_id}. Skipping...")
-                continue # skip record
+                    tqdm.write(f"  ! Missing physiological data for {patient_id}. Skipping...")
+                continue
             physiological_data, physiological_fs = load_signal_data(physiological_data_file)
-            physiological_features = extract_physiological_features(physiological_data, physiological_fs, csv_path=csv_path) # This function can rename, re-reference, resample, etc. the signal data.
+            physiological_features = extract_physiological_features(
+                physiological_data, physiological_fs, csv_path=csv_path)
 
-            # Load the algorithmic annotations.
-            algorithmic_annotations_file = os.path.join(data_folder, ALGORITHMIC_ANNOTATIONS_SUBFOLDER, site_id, f"{patient_id}_ses-{session_id}_caisr_annotations.edf")
-            algorithmic_annotations, algorithmic_fs = load_signal_data(algorithmic_annotations_file)
-            algorithmic_features = extract_algorithmic_annotations_features(algorithmic_annotations)
+            # Load the algorithmic annotations (optional; NaN-padded if missing).
+            algorithmic_annotations_file = resolve_record_file(
+                data_folder, site_id, f"{patient_id}_ses-{session_id}_caisr_annotations.edf",
+                ALGORITHMIC_ANNOTATIONS_SUBFOLDER)
+            if algorithmic_annotations_file is not None:
+                algorithmic_annotations, _ = load_signal_data(algorithmic_annotations_file)
+                algorithmic_features = extract_algorithmic_annotations_features(algorithmic_annotations)
+                del algorithmic_annotations
+            else:
+                algorithmic_features = np.full(N_ALGORITHMIC_FEATURES, float('nan'))
 
-            # Load the human annotations; these data will not be available in the hidden validation and test sets.
-            human_annotations_file = os.path.join(data_folder, HUMAN_ANNOTATIONS_SUBFOLDER, site_id, f"{patient_id}_ses-{session_id}_expert_annotations.edf")
-            human_annotations, human_fs = load_signal_data(human_annotations_file)
-            human_features = extract_human_annotations_features(human_annotations)
+            # Human annotations are unused here and absent on hidden sets; load only if present.
+            human_annotations_file = resolve_record_file(
+                data_folder, site_id, f"{patient_id}_ses-{session_id}_expert_annotations.edf",
+                HUMAN_ANNOTATIONS_SUBFOLDER)
+            if human_annotations_file is not None:
+                human_annotations, _ = load_signal_data(human_annotations_file)
+                _ = extract_human_annotations_features(human_annotations)
+                del human_annotations
 
             # Load the diagnoses; these data will not be available in the hidden validation and test sets.
             diagnosis_file = os.path.join(data_folder, DEMOGRAPHICS_FILE)
@@ -108,10 +143,7 @@ def train_model(data_folder, model_folder, verbose, csv_path=DEFAULT_CSV_PATH):
                 features.append(np.hstack([demographic_features, physiological_features, algorithmic_features]))
                 labels.append(label)
 
-            if 'physiological_data' in locals():
-                del physiological_data
-            if 'algorithmic_annotations' in locals():
-                del algorithmic_annotations
+            del physiological_data
 
         except Exception as e:
             # If an error occurs (e.g., a record is corrupted), log it and move to the next
@@ -120,12 +152,18 @@ def train_model(data_folder, model_folder, verbose, csv_path=DEFAULT_CSV_PATH):
 
     pbar.close()
 
-    features = np.asarray(features, dtype=np.float32)
+    if len(features) == 0:
+        raise ValueError(
+            'No usable training samples were found. Check that EDF files exist under '
+            f'{data_folder} (official nested folders or a flat layout) and that labels are present.'
+        )
+
+    features = np.vstack(features).astype(np.float32)
     labels = np.asarray(labels, dtype=bool)
 
     # Train the models on the features.
     if verbose:
-        print('Training the model on the data...')
+        print(f'Training the model on {features.shape[0]} records with {features.shape[1]} features...')
 
     # This very simple model trains a random forest model with very simple features.
 
@@ -181,21 +219,24 @@ def run_model(model, record, data_folder, verbose):
     demographic_features = extract_demographic_features(patient_data)
 
     # Load the signal data.
-    phys_file = os.path.join(data_folder, PHYSIOLOGICAL_DATA_SUBFOLDER, site_id, f"{patient_id}_ses-{session_id}.edf")
-    if os.path.exists(phys_file):
+    phys_file = resolve_record_file(
+        data_folder, site_id, f"{patient_id}_ses-{session_id}.edf",
+        PHYSIOLOGICAL_DATA_SUBFOLDER)
+    if phys_file is not None:
         phys_data, phys_fs = load_signal_data(phys_file)
-        # Ensure csv_path is accessible or defined
         physiological_features = extract_physiological_features(phys_data, phys_fs)
     else:
-        physiological_features = np.full(49, float('nan')) # Fallback if signal data does not exist
+        physiological_features = np.full(N_PHYSIOLOGICAL_FEATURES, float('nan'))
 
     # Load the algorithmic annotations.
-    algo_file = os.path.join(data_folder, ALGORITHMIC_ANNOTATIONS_SUBFOLDER, site_id, f"{patient_id}_ses-{session_id}_caisr_annotations.edf")
-    if os.path.exists(algo_file):
+    algo_file = resolve_record_file(
+        data_folder, site_id, f"{patient_id}_ses-{session_id}_caisr_annotations.edf",
+        ALGORITHMIC_ANNOTATIONS_SUBFOLDER)
+    if algo_file is not None:
         algo_data, _ = load_signal_data(algo_file)
         algorithmic_features = extract_algorithmic_annotations_features(algo_data)
     else:
-        algorithmic_features = np.full(12, float('nan')) # Fallback if algorithmic annotations do not exist
+        algorithmic_features = np.full(N_ALGORITHMIC_FEATURES, float('nan'))
 
     features = np.hstack([demographic_features, physiological_features, algorithmic_features]).reshape(1, -1)
 
