@@ -11,6 +11,8 @@
 
 import joblib
 import numpy as np
+import mne
+from scipy.signal import welch
 import os
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.pipeline import Pipeline
@@ -242,7 +244,12 @@ def run_model(model, record, data_folder, verbose):
 
     # Apply the model to the features.
     binary_output = model.predict(features)[0]
-    probability_output = model.predict_proba(features)[0][1]
+    probs = model.predict_proba(features)[0]
+    if len(probs) > 1:
+        probability_output = probs[1]
+    else:
+        # Model sadece tek bir sınıf gördüyse çökmek yerine o sınıfın değerini ata
+        probability_output = 1.0 if model.classes_[0] == 1 else 0.0
 
     return binary_output, probability_output
 
@@ -394,34 +401,55 @@ def extract_physiological_features(physiological_data, physiological_fs, csv_pat
                 break 
 
         if sig is not None and len(sig) > 1:
-            # --- Time Domain Features (Very Fast) ---
-            std_val = np.std(sig)
-            mav_val = np.mean(np.abs(sig))
-            
-            # Zero Crossing Rate (Proxy for frequency/slowing)
-            zcr = np.mean(np.diff(np.sign(sig)) != 0)
-            
-            # Root Mean Square
-            rms = np.sqrt(np.mean(sig**2))
-            
-            # Signal Activity (Variance)
-            activity = np.var(sig)
-            
-            # Mobility (Hjorth Parameter) - Proxy for mean frequency
-            # sqrt(var(diff(sig)) / var(sig))
-            diff_sig = np.diff(sig)
-            mobility = np.sqrt(np.var(diff_sig) / activity) if activity > 0 else 0.0
+            # --- 1. MNE ile Sinyal Temizleme (Bandpass Filter) ---
+            # 0.5 - 45 Hz aralığı dışındaki tüm gürültüleri (şebeke, kas artefaktları) kesiyoruz
+            try:
+                # Veriyi MNE'nin beklediği formata (float64) çevirip filtreliyoruz
+                filtered_sig = mne.filter.filter_data(
+                    sig.astype(np.float64), 
+                    sfreq=fs, 
+                    l_freq=0.5, 
+                    h_freq=45.0, 
+                    verbose=False
+                )
+            except ValueError:
+                # Sinyal çok kısaysa veya bozuksa filtreleme çökmesin diye ham sinyale dönüyoruz
+                filtered_sig = sig
 
-            # Complexity (Hjorth Parameter) - Proxy for bandwidth
-            diff2_sig = np.diff(diff_sig)
-            var_d2 = np.var(diff2_sig)
-            var_d1 = np.var(diff_sig)
-            complexity = (np.sqrt(var_d2 / var_d1) / mobility) if (var_d1 > 0 and mobility > 0) else 0.0
+            # --- 2. Güç Spektral Yoğunluğu (PSD) - Welch Metodu ---
+            # Sinyali zaman uzayından frekans uzayına (Fourier Transform) geçiriyoruz
+            nperseg = min(int(fs * 2), len(filtered_sig)) # 2 saniyelik pencerelerle analiz
+            freqs, psd = welch(filtered_sig, fs, nperseg=nperseg)
 
-            final_features.extend([std_val, mav_val, zcr, rms, activity, mobility, complexity])
+            # --- 3. Klinik Frekans Bantlarının Güçlerini Hesaplama ---
+            # Bilişsel bozuklukların en büyük biyobelirteçleri bu dalgaların oranlarındadır
+            bands = {
+                'delta': (0.5, 4),   # Derin uyku / Patolojik yavaşlama
+                'theta': (4, 8),     # Bilişsel yorgunluk
+                'alpha': (8, 12),    # Rahatlamış uyanıklık
+                'beta': (12, 30),    # Aktif düşünme
+                'gamma': (30, 45)    # Yüksek bilişsel işlemler
+            }
+            
+            band_powers = []
+            total_power = np.sum(psd) if np.sum(psd) > 0 else 1.0
+            
+            for fmin, fmax in bands.values():
+                # İlgili frekans aralığındaki indeksleri bul
+                idx = np.logical_and(freqs >= fmin, freqs <= fmax)
+                # O aralıktaki gücü topla ve toplam güce oranla (Relative Power)
+                power = np.sum(psd[idx])
+                relative_power = power / total_power
+                band_powers.append(relative_power)
+
+            # Modelin beklediği 7'li vektör boyutunu korumak için 2 özellik daha ekliyoruz:
+            activity = np.var(filtered_sig) # Filtrelenmiş sinyalin genel varyansı
+            
+            # Toplam 7 özellik: 5 Frekans Bandı (Relative) + Aktivite + Toplam Güç
+            final_features.extend(band_powers + [activity, total_power])
 
         else:
-            # Padding: 7 features per lead type
+            # Padding: 7 özellik boşsa (sinyal yoksa) NaN doldur
             final_features.extend([float('nan')] * 7)
 
     if 'processed_channels' in locals(): del processed_channels
